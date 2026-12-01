@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from app.scheduler import JobStatus, Scheduler, SchedulerError
@@ -397,3 +400,198 @@ def test_api_extension_conflict(client):
         is False
     )
     assert client.post("/reset").json()["clock"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# 三、批量提交（POST /jobs 数组）
+# --------------------------------------------------------------------------- #
+def test_batch_matches_sequential_submissions():
+    """批量提交的派工、占卡与队首预约，必须与同一时刻逐笔提交完全一致。"""
+    items = [(1, 10), (2, 10), (2, 4), (1, 3), (1, 20), (2, 1)]
+    s_batch = make_scheduler()
+    jobs, snap_batch = s_batch.submit_batch(items)
+
+    s_seq = make_scheduler()
+    for g, d in items:
+        s_seq.submit(g, d)
+    snap_seq = s_seq.snapshot()
+
+    assert [j.id for j in jobs] == [1, 2, 3, 4, 5, 6]
+    assert snap_batch == snap_seq  # 作业时间线、节点占用、队首预约全量一致
+
+
+def test_batch_backfill_and_head_reservation():
+    """批量内含回填与队首预约：第 4 笔短作业回填空卡，队首预约保持 t=10。"""
+    s = make_scheduler()
+    jobs, snap = s.submit_batch([(1, 10), (2, 10), (2, 4), (1, 3)])
+    assert [j.id for j in jobs] == [1, 2, 3, 4]
+    assert jobs[0].node == "node-a" and jobs[0].status is JobStatus.RUNNING
+    assert jobs[1].node == "node-b" and jobs[1].status is JobStatus.RUNNING
+    assert jobs[2].status is JobStatus.QUEUED      # 队首：无整节点，预约 t=10
+    assert jobs[3].status is JobStatus.RUNNING     # 短作业回填 node-a 空卡
+    assert jobs[3].actual_end == 3
+    assert snap["head_reservation"]["job_id"] == 3
+    assert snap["head_reservation"]["earliest_start"] == 10
+
+
+def test_batch_all_or_nothing_and_ids_not_consumed():
+    """任一项非法 -> 整批拒收：状态不变、作业号不消耗。"""
+    s = make_scheduler()
+    s.submit(1, 5)  # 已占用 1 号
+    before = s.snapshot()
+    with pytest.raises(SchedulerError):
+        s.submit_batch([(1, 3), (3, 1), (1, 2)])  # 第 2 项超容量
+    assert s._next_id == 2                        # 作业号未消耗
+    assert s.snapshot() == before                 # 状态未变
+    assert s.submit(1, 1).id == 2                 # 下一笔仍从 2 号开始
+
+    # 其他非法形态：空批、超上限、非法参数
+    with pytest.raises(SchedulerError):
+        s.submit_batch([])
+    with pytest.raises(SchedulerError):
+        s.submit_batch([(1, 1)] * 101)
+    with pytest.raises(SchedulerError):
+        s.submit_batch([(1, 1), (1, 0)])
+    assert s._next_id == 3                        # 只消耗了上面成功的那一笔
+
+
+def test_batch_reader_sees_pre_batch_state():
+    """批量派工进行中，并发 snapshot 只能读到开批前或整批后的完整状态。"""
+
+    class SlowScheduler(Scheduler):
+        def _submit_one(self, gpus, duration):
+            time.sleep(0.02)  # 拉长批量窗口，便于观察并发读
+            return super()._submit_one(gpus, duration)
+
+    s = SlowScheduler({"node-a": 2, "node-b": 2})
+    s.submit(2, 50)  # 开批前已有 1 个作业
+    n = 20
+    observations = []
+    stop = threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            observations.append(len(s.snapshot()["jobs"]))
+
+    t = threading.Thread(target=reader)
+    t.start()
+    jobs, snap = s.submit_batch([(1, 1)] * n)
+    stop.set()
+    t.join()
+
+    assert len(jobs) == n
+    assert observations, "读线程应至少完成一次快照"
+    # 读到的作业数只能是 1（开批前）或 1+n（整批后），绝无半成品
+    assert set(observations) <= {1, 1 + n}
+    # 批量进行中确实读到了开批前的完整状态（未被阻塞）
+    assert 1 in observations
+    assert len(snap["jobs"]) == 1 + n              # 整批只有这一份快照
+    assert len(s.snapshot()["jobs"]) == 1 + n
+
+
+def test_concurrent_write_takes_effect_after_batch():
+    """批量进行中发起的其他写入，只能在整批之后生效（写互斥）。"""
+    started = threading.Event()
+
+    class SlowScheduler(Scheduler):
+        def _submit_one(self, gpus, duration):
+            started.set()
+            time.sleep(0.02)
+            return super()._submit_one(gpus, duration)
+
+    s = SlowScheduler({"node-a": 2, "node-b": 2})
+    result = {}
+
+    def run_batch():
+        result["jobs"], result["snap"] = s.submit_batch([(1, 1)] * 10)
+
+    t = threading.Thread(target=run_batch)
+    t.start()
+    assert started.wait(2)          # 确认批量已在派工中
+    s.advance(5)                    # 必须等整批提交后才生效
+    t.join()
+
+    # 批量基于开批前状态：全部作业 submit_time 都是 0，时钟推进发生在整批之后
+    assert all(j.submit_time == 0 for j in result["jobs"])
+    assert result["snap"]["clock"] == 0
+    assert s.clock == 5
+    assert len(s.jobs) == 10
+    # 第一批 4 笔在 t=0 开跑、t=1 完工（证明派工先于推进生效）
+    done = [j for j in s.jobs.values() if j.status is JobStatus.COMPLETED]
+    assert len(done) == 4
+    assert all(j.actual_start == 0 and j.actual_end == 1 for j in done)
+
+
+def test_api_batch_submit_flow(client):
+    """HTTP 批量：回填 + 队首预约，响应给出各项作业号与整批唯一快照。"""
+    r = client.post(
+        "/jobs",
+        json=[
+            {"gpus": 1, "duration": 10},
+            {"gpus": 2, "duration": 10},
+            {"gpus": 2, "duration": 4},
+            {"gpus": 1, "duration": 3},
+        ],
+    )
+    assert r.status_code == 201
+    body = r.json()
+    assert body["job_ids"] == [1, 2, 3, 4]
+    assert [j["id"] for j in body["submitted"]] == [1, 2, 3, 4]
+    assert body["submitted"][2]["status"] == "QUEUED"    # 队首
+    assert body["submitted"][3]["status"] == "RUNNING"   # 回填
+    snap = body["snapshot"]
+    assert snap["head_reservation"]["job_id"] == 3
+    assert snap["head_reservation"]["earliest_start"] == 10
+    assert len(snap["jobs"]) == 4
+    # 与 GET /state 一致（同一时刻视图）
+    assert client.get("/state").json() == snap
+
+
+def test_api_batch_reject_all_or_nothing(client):
+    """HTTP 整批拒收：任一项非法 -> 422，状态不变、作业号不消耗。"""
+    r = client.post(
+        "/jobs",
+        json=[
+            {"gpus": 1, "duration": 5},
+            {"gpus": 3, "duration": 1},   # 超容量
+            {"gpus": 1, "duration": 2},
+        ],
+    )
+    assert r.status_code == 422
+    assert client.get("/jobs").json()["jobs"] == []     # 整批未生效
+    r = client.post("/jobs", json={"gpus": 1, "duration": 1})
+    assert r.json()["submitted"]["id"] == 1             # 作业号未被消耗
+
+    # duration 非法同样整批拒收
+    r = client.post(
+        "/jobs",
+        json=[{"gpus": 1, "duration": 5}, {"gpus": 1, "duration": 0}],
+    )
+    assert r.status_code == 422
+    assert len(client.get("/jobs").json()["jobs"]) == 1
+
+
+def test_api_batch_size_limits(client):
+    assert client.post("/jobs", json=[]).status_code == 422
+    too_many = [{"gpus": 1, "duration": 1}] * 101
+    assert client.post("/jobs", json=too_many).status_code == 422
+    assert client.get("/jobs").json()["jobs"] == []
+
+    one = client.post("/jobs", json=[{"gpus": 1, "duration": 2}])
+    assert one.status_code == 201                       # 1 项数组也走批量
+    assert one.json()["job_ids"] == [1]
+
+    full = client.post("/jobs", json=[{"gpus": 1, "duration": 1}] * 99)
+    assert full.status_code == 201                      # 累计 100 项上限内
+    assert len(full.json()["job_ids"]) == 99
+
+
+def test_api_single_submit_shape_unchanged(client):
+    """原单笔格式照常可用，响应形状不变。"""
+    r = client.post("/jobs", json={"gpus": 2, "duration": 3})
+    assert r.status_code == 201
+    body = r.json()
+    assert set(body) == {"submitted", "snapshot"}
+    assert isinstance(body["submitted"], dict)
+    assert body["submitted"]["id"] == 1
+    assert body["submitted"]["status"] == "RUNNING"

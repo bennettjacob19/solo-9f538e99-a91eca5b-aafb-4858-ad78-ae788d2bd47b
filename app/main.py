@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -23,6 +23,8 @@ app = FastAPI(
         "两台各含 2 张 GPU 的节点。作业用卡必须同节点；"
         "队首排不上时公布最早开跑预约，预约时刻不得被后续作业推迟（节点可换）；"
         "后续作业可保守回填提前开跑；在跑作业可申请延长，违反约束则拒绝。"
+        "POST /jobs 支持单笔对象或 1~100 项数组批量提交：批量按数组顺序派工，"
+        "任一项非法整批拒收（不消耗作业号），整批原子生效且只生成一份快照。"
     ),
 )
 
@@ -30,6 +32,13 @@ app = FastAPI(
 class SubmitRequest(BaseModel):
     gpus: int = Field(..., gt=0, le=2, description="申请 GPU 数（同一作业必须同节点，单节点 2 卡）")
     duration: int = Field(..., gt=0, description="占卡时长（演练时钟刻度）")
+
+
+# 批量提交：1~100 项的数组，整批原子生效（任一项非法则整批拒收）
+BatchSubmitRequest = Annotated[
+    List[SubmitRequest],
+    Field(min_length=1, max_length=100, description="批量提交数组，1~100 项"),
+]
 
 
 class AdvanceRequest(BaseModel):
@@ -40,8 +49,22 @@ class ExtendRequest(BaseModel):
     extra: int = Field(..., gt=0, description="申请延长的时钟刻度数")
 
 
-@app.post("/jobs", summary="提交作业", status_code=201)
-def submit_job(req: SubmitRequest):
+@app.post("/jobs", summary="提交作业（单笔对象或 1~100 项数组）", status_code=201)
+def submit_job(req: Union[SubmitRequest, BatchSubmitRequest]):
+    if isinstance(req, list):
+        # 批量：整批原子生效——任一项非法则整批拒收（不消耗作业号）；
+        # 派工中 GET /state 读到的是开批前的完整状态；
+        # 整批只生成一份全量快照，随响应返回。
+        items = [(item.gpus, item.duration) for item in req]
+        try:
+            jobs, snapshot = scheduler.submit_batch(items)
+        except SchedulerError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "submitted": [job.to_dict() for job in jobs],
+            "job_ids": [job.id for job in jobs],
+            "snapshot": snapshot,
+        }
     try:
         job = scheduler.submit(gpus=req.gpus, duration=req.duration)
     except SchedulerError as exc:
@@ -74,7 +97,7 @@ def get_state():
 
 @app.get("/jobs", summary="列出全部作业")
 def list_jobs():
-    return {"jobs": [j.to_dict() for j in scheduler.snapshot()["jobs"]]}
+    return {"jobs": scheduler.snapshot()["jobs"]}
 
 
 @app.get("/jobs/{job_id}", summary="查询单个作业")

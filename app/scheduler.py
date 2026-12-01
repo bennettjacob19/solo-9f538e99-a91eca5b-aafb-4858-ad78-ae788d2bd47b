@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
@@ -61,6 +62,9 @@ def _gpu_load(intervals: List[Tuple[int, int, int]], t: int) -> int:
 
 
 class Scheduler:
+    # 批量提交的项数上限（与 HTTP 层 min_length=1 / max_length=100 对齐）
+    MAX_BATCH_SIZE = 100
+
     def __init__(self, nodes: Dict[str, int]):
         # nodes: 节点名 -> GPU 数
         if not nodes:
@@ -72,7 +76,11 @@ class Scheduler:
             n: [] for n in nodes
         }  # 节点 -> [(start, end, gpus, job_id)]，仅 RUNNING 作业
         self._next_id = 1
+        # 锁顺序固定为 _write_lock -> _lock，读路径只拿 _lock，不会死锁。
         self._lock = threading.RLock()
+        # 写互斥锁：批量提交与其他写入（submit/advance/extend/reset）串行，
+        # 保证其他写入只能在整批之前或之后生效。
+        self._write_lock = threading.Lock()
         # 当前队首预约：{"job_id", "start"}。只锁定“时刻”，不锁定节点。
         self.head_reservation: Optional[dict] = None
 
@@ -158,34 +166,101 @@ class Scheduler:
     # ------------------------------------------------------------------ #
     # 对外操作
     # ------------------------------------------------------------------ #
-    def submit(self, gpus: int, duration: int) -> Job:
-        with self._lock:
-            if not isinstance(gpus, int) or gpus <= 0:
-                raise SchedulerError("gpus 必须为正整数")
-            if not isinstance(duration, int) or duration <= 0:
-                raise SchedulerError("duration 必须为正整数")
-            if gpus > max(self.nodes.values()):
-                raise SchedulerError(
-                    f"单节点最大 {max(self.nodes.values())} 卡，作业申请 {gpus} 卡无法满足"
-                )
-            job = Job(
-                id=self._next_id,
-                gpus=gpus,
-                duration=duration,
-                submit_time=self.clock,
+    def _validate_item(self, gpus: int, duration: int) -> None:
+        """单笔提交参数校验（不触碰任何状态）。"""
+        if not isinstance(gpus, int) or gpus <= 0:
+            raise SchedulerError("gpus 必须为正整数")
+        if not isinstance(duration, int) or duration <= 0:
+            raise SchedulerError("duration 必须为正整数")
+        if gpus > max(self.nodes.values()):
+            raise SchedulerError(
+                f"单节点最大 {max(self.nodes.values())} 卡，作业申请 {gpus} 卡无法满足"
             )
-            self._next_id += 1
-            self.jobs[job.id] = job
-            self._run_schedule()
-            return job
+
+    def _submit_one(self, gpus: int, duration: int) -> Job:
+        """登记一笔已校验的作业并跑一轮调度（调用方须先完成校验）。"""
+        job = Job(
+            id=self._next_id,
+            gpus=gpus,
+            duration=duration,
+            submit_time=self.clock,
+        )
+        self._next_id += 1
+        self.jobs[job.id] = job
+        self._run_schedule()
+        return job
+
+    def submit(self, gpus: int, duration: int) -> Job:
+        with self._write_lock:
+            with self._lock:
+                self._validate_item(gpus, duration)
+                return self._submit_one(gpus, duration)
+
+    def submit_batch(
+        self, items: List[Tuple[int, int]]
+    ) -> Tuple[List[Job], dict]:
+        """批量提交 1~100 笔作业，返回 (作业列表, 整批完成时的全量快照)。
+
+        语义：
+        - 先校验全部参数；任一项非法则整批拒收——不消耗作业号、不改任何状态；
+        - 按数组顺序逐笔派工，占卡与队首预约和同一时刻逐笔 submit 完全一致；
+        - 整批在私有副本上执行，完成后一次性原子换入：批量进行中，
+          snapshot() 读到的是开批前的完整状态（不会被阻塞、也读不到
+          半成品）；其他写入只能在整批之前或之后生效；
+        - 整批只生成这一份快照。
+        """
+        with self._write_lock:
+            if not items:
+                raise SchedulerError("批量提交至少包含 1 项")
+            if len(items) > self.MAX_BATCH_SIZE:
+                raise SchedulerError(
+                    f"批量提交最多 {self.MAX_BATCH_SIZE} 项，收到 {len(items)} 项"
+                )
+            # 全部校验通过前不触碰状态（作业号也不消耗）
+            for gpus, duration in items:
+                self._validate_item(gpus, duration)
+
+            with self._lock:
+                shadow = self._clone()
+            # 私有副本上逐笔派工：与同一时刻逐笔 submit 走同一套调度逻辑
+            jobs = [shadow._submit_one(g, d) for g, d in items]
+            snapshot = shadow.snapshot()  # 整批唯一的一份全量快照
+            with self._lock:
+                self._adopt(shadow)
+            return jobs, snapshot
+
+    def _clone(self) -> "Scheduler":
+        """把当前已提交状态复制成私有副本（保留子类属性，换发新锁）。"""
+        shadow = object.__new__(type(self))
+        shadow.__dict__ = dict(self.__dict__)
+        shadow._lock = threading.RLock()
+        shadow._write_lock = threading.Lock()
+        shadow.nodes = dict(self.nodes)
+        shadow.jobs = {jid: copy.deepcopy(job) for jid, job in self.jobs.items()}
+        shadow.allocations = {
+            n: list(ivals) for n, ivals in self.allocations.items()
+        }
+        shadow.head_reservation = (
+            dict(self.head_reservation) if self.head_reservation else None
+        )
+        return shadow
+
+    def _adopt(self, shadow: "Scheduler") -> None:
+        """原子换入私有副本的状态（须在 _lock 下调用）。"""
+        self.clock = shadow.clock
+        self.jobs = shadow.jobs
+        self.allocations = shadow.allocations
+        self._next_id = shadow._next_id
+        self.head_reservation = shadow.head_reservation
 
     def advance(self, ticks: int) -> None:
-        with self._lock:
-            if not isinstance(ticks, int) or ticks <= 0:
-                raise SchedulerError("推进量必须为正整数")
-            self.clock += ticks
-            self._complete_finished()
-            self._run_schedule()
+        with self._write_lock:
+            with self._lock:
+                if not isinstance(ticks, int) or ticks <= 0:
+                    raise SchedulerError("推进量必须为正整数")
+                self.clock += ticks
+                self._complete_finished()
+                self._run_schedule()
 
     def extend(self, job_id: int, extra: int) -> dict:
         """在跑作业申请延长 extra 个时钟单位。
@@ -193,65 +268,69 @@ class Scheduler:
         约束：延长后队首（若存在等待队列）的预约时刻不得被推迟。
         被拒绝则作业沿用原结束时刻。
         """
-        with self._lock:
-            if not isinstance(extra, int) or extra <= 0:
-                raise SchedulerError("延长量必须为正整数")
-            job = self.jobs.get(job_id)
-            if job is None:
-                raise SchedulerError(f"作业 {job_id} 不存在")
-            if job.status is not JobStatus.RUNNING:
-                raise SchedulerError(
-                    f"作业 {job_id} 状态为 {job.status.value}，只有 RUNNING 作业可申请延长"
-                )
+        with self._write_lock:
+            with self._lock:
+                return self._extend_locked(job_id, extra)
 
-            old_end = job.actual_end
-            new_end = old_end + extra
-            queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
-            head = queued[0] if queued else None
-
-            # 以“当前已公布的队首预约时刻”为裁决基准（预约不得推迟）
-            reserved_start = (
-                self.head_reservation["start"]
-                if head is not None and self.head_reservation
-                and self.head_reservation["job_id"] == head.id
-                else None
+    def _extend_locked(self, job_id: int, extra: int) -> dict:
+        if not isinstance(extra, int) or extra <= 0:
+            raise SchedulerError("延长量必须为正整数")
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise SchedulerError(f"作业 {job_id} 不存在")
+        if job.status is not JobStatus.RUNNING:
+            raise SchedulerError(
+                f"作业 {job_id} 状态为 {job.status.value}，只有 RUNNING 作业可申请延长"
             )
 
-            # 模拟延长：替换该作业在节点上的占用区间
-            node = job.node
-            saved = list(self.allocations[node])
-            self.allocations[node] = [
-                (s, new_end, g, jid) if jid == job_id else (s, e, g, jid)
-                for s, e, g, jid in saved
-            ]
-            if head is not None:
-                if reserved_start is None:
-                    # 理论不可达：有排队队首时 _run_schedule 必已写预约
-                    approved = False
-                else:
-                    best = self._earliest_start_any_node(
-                        head.gpus, head.duration, max(self.clock, head.submit_time)
-                    )
-                    approved = best is not None and best[0] <= reserved_start
-            else:
-                # 没有等待队列：延长只影响未来，不推迟任何既有预约
-                approved = True
-            if not approved:
-                self.allocations[node] = saved
+        old_end = job.actual_end
+        new_end = old_end + extra
+        queued = [j for j in self._ordered_jobs() if j.status is JobStatus.QUEUED]
+        head = queued[0] if queued else None
 
-            record = {
-                "time": self.clock,
-                "extra": extra,
-                "approved": approved,
-                "end_before": old_end,
-                "end_after": new_end if approved else old_end,
-            }
-            job.extension_log.append(record)
-            if approved:
-                job.actual_end = new_end
-                job.duration = new_end - job.actual_start
-            self._run_schedule()
-            return record
+        # 以“当前已公布的队首预约时刻”为裁决基准（预约不得推迟）
+        reserved_start = (
+            self.head_reservation["start"]
+            if head is not None and self.head_reservation
+            and self.head_reservation["job_id"] == head.id
+            else None
+        )
+
+        # 模拟延长：替换该作业在节点上的占用区间
+        node = job.node
+        saved = list(self.allocations[node])
+        self.allocations[node] = [
+            (s, new_end, g, jid) if jid == job_id else (s, e, g, jid)
+            for s, e, g, jid in saved
+        ]
+        if head is not None:
+            if reserved_start is None:
+                # 理论不可达：有排队队首时 _run_schedule 必已写预约
+                approved = False
+            else:
+                best = self._earliest_start_any_node(
+                    head.gpus, head.duration, max(self.clock, head.submit_time)
+                )
+                approved = best is not None and best[0] <= reserved_start
+        else:
+            # 没有等待队列：延长只影响未来，不推迟任何既有预约
+            approved = True
+        if not approved:
+            self.allocations[node] = saved
+
+        record = {
+            "time": self.clock,
+            "extra": extra,
+            "approved": approved,
+            "end_before": old_end,
+            "end_after": new_end if approved else old_end,
+        }
+        job.extension_log.append(record)
+        if approved:
+            job.actual_end = new_end
+            job.duration = new_end - job.actual_start
+        self._run_schedule()
+        return record
 
     # ------------------------------------------------------------------ #
     # 调度主循环
@@ -440,10 +519,11 @@ class Scheduler:
             }
 
     def reset(self) -> None:
-        with self._lock:
-            self.clock = 0
-            self.jobs.clear()
-            for n in self.allocations:
-                self.allocations[n].clear()
-            self._next_id = 1
-            self.head_reservation = None
+        with self._write_lock:
+            with self._lock:
+                self.clock = 0
+                self.jobs.clear()
+                for n in self.allocations:
+                    self.allocations[n].clear()
+                self._next_id = 1
+                self.head_reservation = None
